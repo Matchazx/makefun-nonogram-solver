@@ -3,9 +3,10 @@
 // branching, line-pattern branching, and deterministic multi-strategy
 // restarts. Fully assigned lines are validated the moment they complete (a
 // wrongly completed line is a contradiction at once, not only at the final
-// verify). Probing runs in full at the root and sparingly deeper (every 8th
-// level, or under 200 unknowns, with a small work cap); other DFS nodes
-// propagate only. Deterministic: every budget is a count of line solves,
+// verify). Probing runs in full at the root and sparingly deeper (only when
+// under 200 unknowns remain, with a small work cap); other DFS nodes
+// propagate only, re-solving just the lines the last branch changed
+// (incremental dirty flags). Deterministic: every budget is a count of line solves,
 // never the clock, so two runs write the same bytes. One run answers all 10
 // instances in /input/<id>/puzzle.txt, writing /output/<id>/solution.txt
 // for each.

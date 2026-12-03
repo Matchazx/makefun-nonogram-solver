@@ -102,10 +102,26 @@ function buildCnf(p: Puzzle, colFirst?: boolean): Cnf {
   const cellVar = (r: number, c: number): number => r * W + c;
   let nVars = W * H;
   const varKind: number[] = new Array(W * H).fill(0);
-  const raw: number[][] = [];
+  const raw: Int32Array[] = [];
   let unsat = false;
 
   function add(lits: number[]): void {
+    // Fast path: no LIT_TRUE/LIT_FALSE sentinels — convert directly,
+    // skipping the intermediate filtered array (one alloc + one copy
+    // saved per clause). Clauses produced are identical to the slow path.
+    let hasSentinel = false;
+    for (let i = 0; i < lits.length; i++) {
+      const l = lits[i]!;
+      if (l === LIT_TRUE) return; // clause satisfied
+      if (l === LIT_FALSE) {
+        hasSentinel = true;
+        break;
+      }
+    }
+    if (!hasSentinel) {
+      raw.push(Int32Array.from(lits));
+      return;
+    }
     const out: number[] = [];
     for (const l of lits) {
       if (l === LIT_TRUE) return; // clause satisfied
@@ -116,7 +132,7 @@ function buildCnf(p: Puzzle, colFirst?: boolean): Cnf {
       unsat = true;
       return;
     }
-    raw.push(out);
+    raw.push(Int32Array.from(out));
   }
 
   function encodeLine(cells: number[], clue: number[]): void {
@@ -199,7 +215,10 @@ function buildCnf(p: Puzzle, colFirst?: boolean): Cnf {
   // are unchanged, so the output grid needs no transposition back; the swap
   // is a pure transpose of the encoding. Default rows = sat9m1 behaviour.
   // An explicit colFirst argument overrides the env knob.
-  const cf = colFirst ?? process.env.ORIENT === 'cols';
+  // Hardcoded winning configuration (sat13): rows-first by default.
+  // The driver passes colFirst explicitly for the min-dpc attempt; no
+  // environment variable affects the encoding.
+  const cf = colFirst ?? false;
   const encodeRows = () => {
     for (let y = 0; y < H; y++) {
       const cells: number[] = [];
@@ -221,7 +240,7 @@ function buildCnf(p: Puzzle, colFirst?: boolean): Cnf {
     encodeRows();
     encodeCols();
   }
-  const clauses = raw.map((a) => Int32Array.from(a));
+  const clauses = raw;
   if (unsat) clauses.push(new Int32Array(0));
   return { nVars, clauses, nBase: clauses.length, varKind: Uint8Array.from(varKind) };
 }
@@ -288,6 +307,9 @@ class Cdcl {
   analyzeTimeMs = 0;
   watchVisits = 0;
   watchVisitsLong = 0;
+  watchDiag = false; // true only with MIN_DIAG=1 (counters are diag-only)
+  lbdSeen: Int32Array; // stamp array for allocation-free LBD counting
+  lbdStamp = 0;
   learntLitsRaw = 0;
   learntLitsMin = 0;
   learntBin = 0;
@@ -311,6 +333,8 @@ class Cdcl {
     this.heapCnt = new Int32Array(nVars);
     this.lostFlag = new Uint8Array(nVars);
     this.diag = process.env.HEAP_DIAG === '1';
+    this.watchDiag = process.env.MIN_DIAG === '1';
+    this.lbdSeen = new Int32Array(nVars);
     this.conflictBudget = conflictBudget;
     this.assign = new Int8Array(nVars);
     this.level = new Int32Array(nVars);
@@ -332,9 +356,11 @@ class Cdcl {
       this.heapPush(this.activity[v], v);
     }
     for (let i = 0; i < clauses.length; i++) this.addClause(clauses[i]!, false);
-    this.minMode = parseInt(process.env.MIN_MODE ?? '2', 10);
-    this.minMaxLen = parseInt(process.env.MIN_MAX_LEN ?? '96', 10);
-    this.minVisitCap = parseInt(process.env.MIN_VISIT_CAP ?? '2000', 10);
+    // Hardcoded winning configuration (sat13): recursive minimisation,
+    // max learnt length 96, 2000 reason-literal visit cap. No env override.
+    this.minMode = 2;
+    this.minMaxLen = 96;
+    this.minVisitCap = 2000;
   }
 
   addClause(c: Int32Array, learnt: boolean): number {
@@ -388,47 +414,51 @@ class Cdcl {
 
   // ---- VSIDS heap (max-heap, lazy staleness) ----
   heapPush(act: number, v: number): void {
+    const heapAct = this.heapAct;
+    const heapVar = this.heapVar;
     this.heapCnt[v]++;
-    let i = this.heapAct.length;
-    this.heapAct.push(act);
-    this.heapVar.push(v);
+    let i = heapAct.length;
+    heapAct.push(act);
+    heapVar.push(v);
     while (i > 0) {
       const par = (i - 1) >> 1;
-      if (this.heapAct[par]! >= this.heapAct[i]!) break;
-      const ta = this.heapAct[par]!;
-      const tv = this.heapVar[par]!;
-      this.heapAct[par] = this.heapAct[i]!;
-      this.heapVar[par] = this.heapVar[i]!;
-      this.heapAct[i] = ta;
-      this.heapVar[i] = tv;
+      if (heapAct[par]! >= heapAct[i]!) break;
+      const ta = heapAct[par]!;
+      const tv = heapVar[par]!;
+      heapAct[par] = heapAct[i]!;
+      heapVar[par] = heapVar[i]!;
+      heapAct[i] = ta;
+      heapVar[i] = tv;
       i = par;
     }
   }
 
   heapPop(): number {
-    const n = this.heapAct.length;
+    const heapAct = this.heapAct;
+    const heapVar = this.heapVar;
+    const n = heapAct.length;
     if (n === 0) return -1;
-    const topVar = this.heapVar[0]!;
+    const topVar = heapVar[0]!;
     if (topVar >= 0) this.heapCnt[topVar]--;
-    const lastAct = this.heapAct.pop()!;
-    const lastVar = this.heapVar.pop()!;
+    const lastAct = heapAct.pop()!;
+    const lastVar = heapVar.pop()!;
     if (n > 1) {
-      this.heapAct[0] = lastAct;
-      this.heapVar[0] = lastVar;
+      heapAct[0] = lastAct;
+      heapVar[0] = lastVar;
       let i = 0;
       for (;;) {
         const l = 2 * i + 1;
         const r = l + 1;
         let m = i;
-        if (l < this.heapAct.length && this.heapAct[l]! > this.heapAct[m]!) m = l;
-        if (r < this.heapAct.length && this.heapAct[r]! > this.heapAct[m]!) m = r;
+        if (l < heapAct.length && heapAct[l]! > heapAct[m]!) m = l;
+        if (r < heapAct.length && heapAct[r]! > heapAct[m]!) m = r;
         if (m === i) break;
-        const ta = this.heapAct[m]!;
-        const tv = this.heapVar[m]!;
-        this.heapAct[m] = this.heapAct[i]!;
-        this.heapVar[m] = this.heapVar[i]!;
-        this.heapAct[i] = ta;
-        this.heapVar[i] = tv;
+        const ta = heapAct[m]!;
+        const tv = heapVar[m]!;
+        heapAct[m] = heapAct[i]!;
+        heapVar[m] = heapVar[i]!;
+        heapAct[i] = ta;
+        heapVar[i] = tv;
         i = m;
       }
     }
@@ -493,6 +523,7 @@ class Cdcl {
   propagate(): number {
     const assign = this.assign;
     const watches = this.watches;
+    const binByFalse = this.binByFalse;
     const cls = this.cls;
     const clsAlive = this.clsAlive;
     const clsLearnt = this.clsLearnt;
@@ -507,7 +538,7 @@ class Cdcl {
       const falseLit = p ^ 1;
       // Binary fast path: 83% of clauses are binary. Each entry is
       // (otherLit, clauseId); the other literal is implied directly.
-      const bl = this.binByFalse[falseLit]!;
+      const bl = binByFalse[falseLit]!;
       for (let k = 0; k < bl.length; k += 2) {
         const other = bl[k]!;
         const oa = assign[other >> 1]!;
@@ -546,8 +577,10 @@ class Cdcl {
           i++;
           continue;
         }
-        this.watchVisits++;
-        if (cl.length > 8) this.watchVisitsLong++;
+        if (this.watchDiag) {
+          this.watchVisits++;
+          if (cl.length > 8) this.watchVisitsLong++;
+        }
         // Ensure the falsified literal sits at index 1.
         if (cl[0] === falseLit) {
           cl[0] = cl[1]!;
@@ -654,34 +687,45 @@ class Cdcl {
   analyze(confl: number): number {
     const a0 = Date.now();
     const learnt: number[] = [0];
-    let index = this.trail.length - 1;
+    // Locals for the hot loop (all stable references during analyze;
+    // trailLim.length is invariant here — no decisions happen in analyze).
+    const cls = this.cls;
+    const clsLearnt = this.clsLearnt;
+    const clsAct = this.clsAct;
+    const seen = this.seen;
+    const level = this.level;
+    const trail = this.trail;
+    const reasonArr = this.reason;
+    const seenList = this.seenList;
+    const dl = this.trailLim.length;
+    let index = trail.length - 1;
     let pathC = 0;
     let p = -1;
     let c = confl;
     for (;;) {
-      const cl = this.cls[c]!;
-      if (this.clsLearnt[c]) {
-        this.clsAct[c] = (this.clsAct[c] || 0) + 1;
+      const cl = cls[c]!;
+      if (clsLearnt[c]) {
+        clsAct[c] = (clsAct[c] || 0) + 1;
         this.learntHits++;
       }
       for (let j = p === -1 ? 0 : 1; j < cl.length; j++) {
         const q = cl[j]!;
         const v = q >> 1;
-        if (this.seen[v] === 0 && this.level[v] > 0) {
+        if (seen[v] === 0 && level[v] > 0) {
           this.bumpActivity(v);
-          this.seen[v] = 1;
-          this.seenList.push(v);
-          if (this.level[v] >= this.decisionLevel()) pathC++;
+          seen[v] = 1;
+          seenList.push(v);
+          if (level[v] >= dl) pathC++;
           else learnt.push(q);
         }
       }
       // Select the most recent seen literal on the trail.
-      while (this.seen[this.trail[index]! >> 1] === 0) index--;
-      p = this.trail[index]!;
+      while (seen[trail[index]! >> 1] === 0) index--;
+      p = trail[index]!;
       index--;
       const pv = p >> 1;
-      const reason = this.reason[pv];
-      this.seen[pv] = 0;
+      const reason = reasonArr[pv];
+      seen[pv] = 0;
       pathC--;
       if (pathC <= 0) break;
       // The decision literal is the earliest at this level, so the reverse
@@ -708,27 +752,32 @@ class Cdcl {
     }
     this.learntLitsMin += learnt.length;
     this.lenMinArr.push(learnt.length);
-    // LBD of the final learnt clause (distinct decision levels).
-    {
-      const lvSet = new Set<number>();
-      for (const l of learnt) lvSet.add(this.level[l >> 1]);
-      const lbd = lvSet.size;
-      this.lbdHist[lbd] = (this.lbdHist[lbd] ?? 0) + 1;
-    }
     // Clear seen flags.
-    for (const v of this.seenList) this.seen[v] = 0;
-    this.seenList.length = 0;
-    // Backjump level = max level among learnt[1..].
+    for (const v of seenList) seen[v] = 0;
+    seenList.length = 0;
+    // Backjump level = max level among learnt[1..]. LBD (distinct decision
+    // levels in the learnt clause) is counted in the same pass with a stamp
+    // array — identical values to the old per-conflict Set, no allocation.
     let bt = 0;
+    let lbd = 0;
+    const stamp = ++this.lbdStamp;
+    const lbdSeen = this.lbdSeen;
     for (let i = 1; i < learnt.length; i++) {
-      const lv = this.level[learnt[i]! >> 1];
+      const lv = level[learnt[i]! >> 1];
       if (lv > bt) bt = lv;
+      if (lbdSeen[lv] !== stamp) {
+        lbdSeen[lv] = stamp;
+        lbd++;
+      }
     }
+    const lv0 = level[learnt[0]! >> 1];
+    if (lbdSeen[lv0] !== stamp) lbd++;
+    this.lbdHist[lbd] = (this.lbdHist[lbd] ?? 0) + 1;
     // Order learnt[1] as the max-level literal (so it gets watched).
     if (learnt.length > 2) {
       let mi = 1;
       for (let i = 2; i < learnt.length; i++)
-        if (this.level[learnt[i]! >> 1] > this.level[learnt[mi]! >> 1]) mi = i;
+        if (level[learnt[i]! >> 1] > level[learnt[mi]! >> 1]) mi = i;
       const tmp = learnt[1]!;
       learnt[1] = learnt[mi]!;
       learnt[mi] = tmp;
@@ -749,6 +798,10 @@ class Cdcl {
   minimise(learnt: number[]): number {
     this.minVisits = 0;
     this.minCapTripped = false;
+    const reason = this.reason;
+    const level = this.level;
+    const cls = this.cls;
+    const seen = this.seen;
     if (this.minMode === 1) {
       // One-level: remove q if every non-root literal in reason(q) is
       // already in the learnt clause.
@@ -756,15 +809,15 @@ class Cdcl {
       let removed = 0;
       for (let i = 1; i < learnt.length; i++) {
         const q = learnt[i]!;
-        const r = this.reason[q >> 1];
+        const r = reason[q >> 1];
         let redundant = false;
         if (r >= 0) {
           redundant = true;
-          const cl = this.cls[r]!;
+          const cl = cls[r]!;
           for (let k = 1; k < cl.length; k++) {
             const a = cl[k]!;
             const av = a >> 1;
-            if (this.seen[av] === 0 && this.level[av] > 0) {
+            if (seen[av] === 0 && level[av] > 0) {
               redundant = false;
               break;
             }
@@ -781,12 +834,12 @@ class Cdcl {
     // in reason(q) is in the learnt clause or itself redundant.
     let abstractLevels = 0;
     for (let i = 1; i < learnt.length; i++)
-      abstractLevels |= 1 << (this.level[learnt[i]! >> 1] % 32);
+      abstractLevels |= 1 << (level[learnt[i]! >> 1] % 32);
     let j = 1;
     let removed = 0;
     for (let i = 1; i < learnt.length; i++) {
       const q = learnt[i]!;
-      if (this.reason[q >> 1] === -1 || !this.litRedundant(q, abstractLevels)) {
+      if (reason[q >> 1] === -1 || !this.litRedundant(q, abstractLevels)) {
         learnt[j++] = q;
       } else {
         removed++;
@@ -802,18 +855,25 @@ class Cdcl {
   // when the per-conflict visit cap is hit.
   litRedundant(pLit: number, abstractLevels: number): boolean {
     if (this.minCapTripped) return false;
-    this.minStack.length = 0;
-    this.minMarked.length = 0;
-    this.minStack.push(pLit);
-    while (this.minStack.length > 0) {
-      const q = this.minStack.pop()!;
+    const reason = this.reason;
+    const cls = this.cls;
+    const seen = this.seen;
+    const level = this.level;
+    const seenList = this.seenList;
+    const minStack = this.minStack;
+    const minMarked = this.minMarked;
+    minStack.length = 0;
+    minMarked.length = 0;
+    minStack.push(pLit);
+    while (minStack.length > 0) {
+      const q = minStack.pop()!;
       const qv = q >> 1;
-      const r = this.reason[qv];
+      const r = reason[qv];
       if (r < 0) {
         this.minCleanup();
         return false;
       }
-      const cl = this.cls[r]!;
+      const cl = cls[r]!;
       for (let k = 1; k < cl.length; k++) {
         const a = cl[k]!;
         const av = a >> 1;
@@ -826,12 +886,12 @@ class Cdcl {
           this.minCleanup();
           return false;
         }
-        if (this.seen[av] === 0 && this.level[av] > 0) {
-          if (this.reason[av] !== -1 && (abstractLevels & (1 << (this.level[av] % 32))) !== 0) {
-            this.seen[av] = 1;
-            this.seenList.push(av);
-            this.minMarked.push(av);
-            this.minStack.push(a);
+        if (seen[av] === 0 && level[av] > 0) {
+          if (reason[av] !== -1 && (abstractLevels & (1 << (level[av] % 32))) !== 0) {
+            seen[av] = 1;
+            seenList.push(av);
+            minMarked.push(av);
+            minStack.push(a);
           } else {
             this.minCleanup();
             return false;
@@ -943,8 +1003,7 @@ interface SatStats {
 }
 
 function conflictBudgetFor(p: Puzzle): number {
-  const env = process.env.SAT_CONFLICTS;
-  if (env) return parseInt(env, 10);
+  // Hardcoded budgets (sat13): no env override.
   const m = Math.max(p.width, p.height);
   if (m <= 30) return 20000;
   if (m <= 50) return 50000;
@@ -1031,8 +1090,12 @@ function finishSolve(p: Puzzle, cnf: Cnf, solver: Cdcl, res: string, t0: number)
 }
 
 function solvePuzzle(p: Puzzle, budget?: number, colFirst?: boolean): { grid: Int8Array | null; stats: SatStats } {
+  const tb = process.env.TIMING === '1' ? Date.now() : 0;
   const cnf = buildCnf(p, colFirst);
-  const solver = new Cdcl(cnf.nVars, cnf.clauses, budget ?? conflictBudgetFor(p), p.width * p.height, cnf.varKind, parseInt(process.env.HEAP_MODE ?? '1', 10));
+  const tb2 = process.env.TIMING === '1' ? Date.now() : 0;
+  // Hardcoded winning configuration (sat13): heap mode 1 (standard reinsertion).
+  const solver = new Cdcl(cnf.nVars, cnf.clauses, budget ?? conflictBudgetFor(p), p.width * p.height, cnf.varKind, 1);
+  if (process.env.TIMING === '1') console.error(`timing ${p.width}x${p.height} build=${tb2 - tb}ms ctor=${Date.now() - tb2}ms`);
   const t0 = Date.now();
   const res = solver.solve();
   return finishSolve(p, cnf, solver, res, t0);
@@ -1072,7 +1135,11 @@ const O = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
 // Outputs are written INCREMENTALLY (empty grids upfront, real grids as
 // soon as a puzzle solves and verifies) so a 60s grader kill still
 // leaves every solved puzzle's file on disk.
-const PROBE_BUDGET = 1000;
+// Probe budget 750 (sat13): dpc ranking at 750 matches the 1000 ranking
+// (min i009 2.22, max i007 5.86; margins 38%/56%, wider than at 1000),
+// while saving 250 conflicts x 4 probes ~0.55s. Probe @500 was rejected:
+// the max flips to i008 there (margin 1%).
+const PROBE_BUDGET = 750;
 const BIG_BUDGET = 65000;
 const BIG_PHASE_CAP = 134000; // probes (4k) + min attempt (65k) + max attempt (65k)
 
@@ -1121,7 +1188,7 @@ if (big.length > 0) {
   for (const id of big) {
     const p = puzzles.get(id)!;
     const cnf = buildCnf(p, false);
-    const solver = new Cdcl(cnf.nVars, cnf.clauses, PROBE_BUDGET, p.width * p.height, cnf.varKind, parseInt(process.env.HEAP_MODE ?? '1', 10));
+    const solver = new Cdcl(cnf.nVars, cnf.clauses, PROBE_BUDGET, p.width * p.height, cnf.varKind, 1);
     solver.solve();
     bigSpent += solver.conflicts;
     const dpc = solver.decisions / Math.max(1, solver.conflicts);

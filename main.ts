@@ -89,17 +89,19 @@ interface Cnf {
   nVars: number;
   clauses: Int32Array[];
   nBase: number;
+  varKind: Uint8Array; // 0=cell, 1=U, 2=F
 }
 
 /**
  * Encode one puzzle as CNF. Cell vars are 0..W*H-1 (row-major). Aux vars
  * follow. Returns the clause list (Int32Arrays of literals).
  */
-function buildCnf(p: Puzzle): Cnf {
+function buildCnf(p: Puzzle, colFirst?: boolean): Cnf {
   const W = p.width;
   const H = p.height;
   const cellVar = (r: number, c: number): number => r * W + c;
   let nVars = W * H;
+  const varKind: number[] = new Array(W * H).fill(0);
   const raw: number[][] = [];
   let unsat = false;
 
@@ -141,6 +143,7 @@ function buildCnf(p: Puzzle): Cnf {
     for (let j = 0; j < k; j++) {
       const row: number[] = [];
       for (let t = lo[j]!; t < hi[j]!; t++) row.push(nVars++);
+      for (const v of row) varKind[v] = 1;
       U.push(row);
     }
     const uLit = (j: number, t: number): number => {
@@ -162,6 +165,7 @@ function buildCnf(p: Puzzle): Cnf {
     for (let j = 0; j < k; j++) {
       const row: number[] = [];
       for (let pp = lo[j]!; pp < hi[j]! + clue[j]!; pp++) row.push(nVars++);
+      for (const v of row) varKind[v] = 2;
       F.push(row);
     }
     for (let j = 0; j < k; j++) {
@@ -190,19 +194,36 @@ function buildCnf(p: Puzzle): Cnf {
     }
   }
 
-  for (let y = 0; y < H; y++) {
-    const cells: number[] = [];
-    for (let x = 0; x < W; x++) cells.push(cellVar(y, x));
-    encodeLine(cells, p.rows[y]!);
-  }
-  for (let x = 0; x < W; x++) {
-    const cells: number[] = [];
-    for (let y = 0; y < H; y++) cells.push(cellVar(y, x));
-    encodeLine(cells, p.cols[x]!);
+  // Orientation knob (Experiment 6): ORIENT=cols encodes columns first, so
+  // column U/F vars get the lower numbers (and heap-tie priority). Cell vars
+  // are unchanged, so the output grid needs no transposition back; the swap
+  // is a pure transpose of the encoding. Default rows = sat9m1 behaviour.
+  // An explicit colFirst argument overrides the env knob.
+  const cf = colFirst ?? process.env.ORIENT === 'cols';
+  const encodeRows = () => {
+    for (let y = 0; y < H; y++) {
+      const cells: number[] = [];
+      for (let x = 0; x < W; x++) cells.push(cellVar(y, x));
+      encodeLine(cells, p.rows[y]!);
+    }
+  };
+  const encodeCols = () => {
+    for (let x = 0; x < W; x++) {
+      const cells: number[] = [];
+      for (let y = 0; y < H; y++) cells.push(cellVar(y, x));
+      encodeLine(cells, p.cols[x]!);
+    }
+  };
+  if (cf) {
+    encodeCols();
+    encodeRows();
+  } else {
+    encodeRows();
+    encodeCols();
   }
   const clauses = raw.map((a) => Int32Array.from(a));
   if (unsat) clauses.push(new Int32Array(0));
-  return { nVars, clauses, nBase: clauses.length };
+  return { nVars, clauses, nBase: clauses.length, varKind: Uint8Array.from(varKind) };
 }
 
 // ---- CDCL solver (MiniSat-style, deterministic) ----
@@ -226,6 +247,26 @@ class Cdcl {
   // Max-heap of [activity, var], lazy (stale entries discarded on pop).
   heapAct: number[] = [];
   heapVar: number[] = [];
+  heapMode: number; // 0=current, 1=standard, 2=delayed
+  solveEntered = false; // true once solve()'s prologue has run (re-entrancy guard for exact continuation)
+  varKind: Uint8Array;
+  heapCnt: Int32Array; // live heap entries per var
+  diag: boolean;
+  // Diagnostics (diag only).
+  discardAssigned = 0; // pickVar pops an entry of an assigned var
+  lostAtUnassign = 0; // var unassigned in cancelUntil with heapCnt==0
+  lostProp = 0; // of those, propagated (reason != -1)
+  lostDec = 0; // of those, decision vars
+  lostViaDiscard = 0; // of those, flagged as discarded-while-assigned
+  rebuilds = 0; // heap drain rebuilds
+  decCell = 0;
+  decU = 0;
+  decF = 0;
+  sampN = 0;
+  sampBetter = 0; // samples where a higher-activity unassigned var exists
+  sampRatioSum = 0; // selected activity / max unassigned activity
+  sampPctSum = 0; // percentile of selected activity among unassigned
+  lostFlag: Uint8Array; // var lost all heap entries while assigned
   seen: Uint8Array;
   seenList: number[] = [];
   conflicts = 0;
@@ -234,13 +275,42 @@ class Cdcl {
   learntTotal = 0;
   learntSmall = 0; // learned clauses of size <= 8
   learntHits = 0; // learned clauses that propagated or took part in a conflict
+  // Minimisation (Experiment B) + LBD instrumentation.
+  minMode = 0;
+  minMaxLen = 96;
+  minVisitCap = 2000;
+  minRemoved1 = 0;
+  minRemovedR = 0;
+  minClauses = 0;
+  minVisitTotal = 0;
+  minCapHits = 0;
+  minTimeMs = 0;
+  analyzeTimeMs = 0;
+  watchVisits = 0;
+  watchVisitsLong = 0;
+  learntLitsRaw = 0;
+  learntLitsMin = 0;
+  learntBin = 0;
+  learntTern = 0;
+  lenRawArr: number[] = [];
+  lenMinArr: number[] = [];
+  lbdHist: number[] = [];
+  minStack: number[] = [];
+  minMarked: number[] = [];
+  minVisits = 0;
+  minCapTripped = false;
   conflictBudget: number;
   restartCount = 0;
   nextRestart = 100;
   reduceAt = 2000;
 
-  constructor(nVars: number, clauses: Int32Array[], conflictBudget: number, cellVars: number) {
+  constructor(nVars: number, clauses: Int32Array[], conflictBudget: number, cellVars: number, varKind: Uint8Array, heapMode: number) {
     this.nVars = nVars;
+    this.varKind = varKind;
+    this.heapMode = heapMode;
+    this.heapCnt = new Int32Array(nVars);
+    this.lostFlag = new Uint8Array(nVars);
+    this.diag = process.env.HEAP_DIAG === '1';
     this.conflictBudget = conflictBudget;
     this.assign = new Int8Array(nVars);
     this.level = new Int32Array(nVars);
@@ -262,6 +332,9 @@ class Cdcl {
       this.heapPush(this.activity[v], v);
     }
     for (let i = 0; i < clauses.length; i++) this.addClause(clauses[i]!, false);
+    this.minMode = parseInt(process.env.MIN_MODE ?? '2', 10);
+    this.minMaxLen = parseInt(process.env.MIN_MAX_LEN ?? '96', 10);
+    this.minVisitCap = parseInt(process.env.MIN_VISIT_CAP ?? '2000', 10);
   }
 
   addClause(c: Int32Array, learnt: boolean): number {
@@ -315,6 +388,7 @@ class Cdcl {
 
   // ---- VSIDS heap (max-heap, lazy staleness) ----
   heapPush(act: number, v: number): void {
+    this.heapCnt[v]++;
     let i = this.heapAct.length;
     this.heapAct.push(act);
     this.heapVar.push(v);
@@ -335,6 +409,7 @@ class Cdcl {
     const n = this.heapAct.length;
     if (n === 0) return -1;
     const topVar = this.heapVar[0]!;
+    if (topVar >= 0) this.heapCnt[topVar]--;
     const lastAct = this.heapAct.pop()!;
     const lastVar = this.heapVar.pop()!;
     if (n > 1) {
@@ -373,6 +448,7 @@ class Cdcl {
     for (;;) {
       if (this.heapAct.length === 0) {
         // Rebuild: heap drained (all entries stale/consumed).
+        if (this.diag) this.rebuilds++;
         for (let v = 0; v < this.nVars; v++)
           if (this.assign[v] === 0) this.heapPush(this.activity[v], v);
         if (this.heapAct.length === 0) return -1;
@@ -380,10 +456,36 @@ class Cdcl {
       const act = this.heapAct[0]!;
       const v = this.heapPop();
       if (v < 0) continue;
-      if (this.assign[v] !== 0) continue;
+      if (this.assign[v] !== 0) {
+        if (this.diag) {
+          this.discardAssigned++;
+          if (this.heapCnt[v] === 0) this.lostFlag[v] = 1;
+        }
+        continue;
+      }
       if (this.activity[v] !== act) continue; // stale entry
       return v;
     }
+  }
+
+  // Sampled diagnostic: compare the selected var's activity with the true
+  // max activity among unassigned vars (every 200th decision only).
+  samplePick(sel: number): void {
+    const selAct = this.activity[sel];
+    let maxAct = 0;
+    let nUn = 0;
+    let nBelow = 0;
+    for (let v = 0; v < this.nVars; v++) {
+      if (this.assign[v] !== 0) continue;
+      nUn++;
+      const a = this.activity[v];
+      if (a > maxAct) maxAct = a;
+      if (a < selAct) nBelow++;
+    }
+    this.sampN++;
+    if (maxAct > selAct) this.sampBetter++;
+    this.sampRatioSum += maxAct > 0 ? selAct / maxAct : 1;
+    this.sampPctSum += nUn > 0 ? nBelow / nUn : 1;
   }
 
   // ---- unit propagation (2-watched literals). Returns conflicting clause id or -1. ----
@@ -444,6 +546,8 @@ class Cdcl {
           i++;
           continue;
         }
+        this.watchVisits++;
+        if (cl.length > 8) this.watchVisitsLong++;
         // Ensure the falsified literal sits at index 1.
         if (cl[0] === falseLit) {
           cl[0] = cl[1]!;
@@ -518,8 +622,28 @@ class Cdcl {
         this.assign[v] = 0;
         this.phase[v] = (this.trail[i]! & 1) ? 0 : 1;
         this.reason[v] = -1;
-        // Re-insert decision vars into the heap so they stay decidable.
-        if (wasDecision) this.heapPush(this.activity[v], v);
+        if (this.diag && this.heapCnt[v] === 0) {
+          this.lostAtUnassign++;
+          if (wasDecision) this.lostDec++;
+          else this.lostProp++;
+          if (this.lostFlag[v] === 1) this.lostViaDiscard++;
+        }
+        this.lostFlag[v] = 0;
+        // Heap reinsertion variants (mode 0 = current behaviour).
+        if (this.heapMode === 0) {
+          // Re-insert decision vars into the heap so they stay decidable.
+          if (wasDecision) this.heapPush(this.activity[v], v);
+        } else if (this.heapMode === 1) {
+          // Standard: every unassigned var is represented after backtrack.
+          if (this.heapCnt[v] === 0) this.heapPush(this.activity[v], v);
+        } else {
+          // Delayed: decisions as current; propagated vars only if bumped
+          // at least once (activity >= 1: cells always qualify, aux vars
+          // need a conflict bump) and currently unrepresented.
+          if (wasDecision) this.heapPush(this.activity[v], v);
+          else if (this.heapCnt[v] === 0 && this.activity[v] >= 1)
+            this.heapPush(this.activity[v], v);
+        }
       }
       this.trail.length = lim;
       this.qhead = Math.min(this.qhead, lim);
@@ -528,6 +652,7 @@ class Cdcl {
 
   // ---- 1-UIP conflict analysis. Returns the backjump level, or -1 if UNSAT. ----
   analyze(confl: number): number {
+    const a0 = Date.now();
     const learnt: number[] = [0];
     let index = this.trail.length - 1;
     let pathC = 0;
@@ -567,6 +692,29 @@ class Cdcl {
       c = reason;
     }
     learnt[0] = p ^ 1;
+    // Record raw learnt length.
+    this.learntLitsRaw += learnt.length;
+    this.lenRawArr.push(learnt.length);
+    // --- bounded learnt-clause minimisation (Experiment B, MiniSat-style) ---
+    // Runs after 1-UIP derivation, before the backjump level is computed.
+    // seen[] currently marks exactly the learnt[1..] vars.
+    if (this.minMode > 0 && learnt.length <= this.minMaxLen) {
+      const m0 = Date.now();
+      this.minClauses++;
+      const removed = this.minimise(learnt);
+      this.minTimeMs += Date.now() - m0;
+      if (this.minMode === 1) this.minRemoved1 += removed;
+      else this.minRemovedR += removed;
+    }
+    this.learntLitsMin += learnt.length;
+    this.lenMinArr.push(learnt.length);
+    // LBD of the final learnt clause (distinct decision levels).
+    {
+      const lvSet = new Set<number>();
+      for (const l of learnt) lvSet.add(this.level[l >> 1]);
+      const lbd = lvSet.size;
+      this.lbdHist[lbd] = (this.lbdHist[lbd] ?? 0) + 1;
+    }
     // Clear seen flags.
     for (const v of this.seenList) this.seen[v] = 0;
     this.seenList.length = 0;
@@ -587,10 +735,115 @@ class Cdcl {
     }
     const learntArr = Int32Array.from(learnt);
     if (learntArr.length <= 8) this.learntSmall++;
+    if (learntArr.length === 2) this.learntBin++;
+    if (learntArr.length === 3) this.learntTern++;
     const id = this.addClause(learntArr, true);
     this.cancelUntil(bt);
     this.enqueue(learnt[0]!, id);
+    this.analyzeTimeMs += Date.now() - a0;
     return bt;
+  }
+
+  // Minimise learnt[] in place (learnt[0] is the asserting literal, kept).
+  // Returns the number of literals removed. seen[] marks learnt[1..] vars.
+  minimise(learnt: number[]): number {
+    this.minVisits = 0;
+    this.minCapTripped = false;
+    if (this.minMode === 1) {
+      // One-level: remove q if every non-root literal in reason(q) is
+      // already in the learnt clause.
+      let j = 1;
+      let removed = 0;
+      for (let i = 1; i < learnt.length; i++) {
+        const q = learnt[i]!;
+        const r = this.reason[q >> 1];
+        let redundant = false;
+        if (r >= 0) {
+          redundant = true;
+          const cl = this.cls[r]!;
+          for (let k = 1; k < cl.length; k++) {
+            const a = cl[k]!;
+            const av = a >> 1;
+            if (this.seen[av] === 0 && this.level[av] > 0) {
+              redundant = false;
+              break;
+            }
+          }
+        }
+        if (redundant) removed++;
+        else learnt[j++] = q;
+      }
+      learnt.length = j;
+      this.minVisitTotal += this.minVisits;
+      return removed;
+    }
+    // Recursive (MiniSat litRedundant): q is redundant if every literal
+    // in reason(q) is in the learnt clause or itself redundant.
+    let abstractLevels = 0;
+    for (let i = 1; i < learnt.length; i++)
+      abstractLevels |= 1 << (this.level[learnt[i]! >> 1] % 32);
+    let j = 1;
+    let removed = 0;
+    for (let i = 1; i < learnt.length; i++) {
+      const q = learnt[i]!;
+      if (this.reason[q >> 1] === -1 || !this.litRedundant(q, abstractLevels)) {
+        learnt[j++] = q;
+      } else {
+        removed++;
+      }
+    }
+    learnt.length = j;
+    this.minVisitTotal += this.minVisits;
+    return removed;
+  }
+
+  // MiniSat-style recursive redundancy test. seen[] marks learnt-clause
+  // vars plus vars marked during this call. Returns false conservatively
+  // when the per-conflict visit cap is hit.
+  litRedundant(pLit: number, abstractLevels: number): boolean {
+    if (this.minCapTripped) return false;
+    this.minStack.length = 0;
+    this.minMarked.length = 0;
+    this.minStack.push(pLit);
+    while (this.minStack.length > 0) {
+      const q = this.minStack.pop()!;
+      const qv = q >> 1;
+      const r = this.reason[qv];
+      if (r < 0) {
+        this.minCleanup();
+        return false;
+      }
+      const cl = this.cls[r]!;
+      for (let k = 1; k < cl.length; k++) {
+        const a = cl[k]!;
+        const av = a >> 1;
+        this.minVisits++;
+        if (this.minVisits > this.minVisitCap) {
+          if (!this.minCapTripped) {
+            this.minCapTripped = true;
+            this.minCapHits++;
+          }
+          this.minCleanup();
+          return false;
+        }
+        if (this.seen[av] === 0 && this.level[av] > 0) {
+          if (this.reason[av] !== -1 && (abstractLevels & (1 << (this.level[av] % 32))) !== 0) {
+            this.seen[av] = 1;
+            this.seenList.push(av);
+            this.minMarked.push(av);
+            this.minStack.push(a);
+          } else {
+            this.minCleanup();
+            return false;
+          }
+        }
+      }
+    }
+    return true;
+  }
+
+  minCleanup(): void {
+    for (const mv of this.minMarked) this.seen[mv] = 0;
   }
 
   luby(i: number): number {
@@ -618,19 +871,26 @@ class Cdcl {
   }
 
   solve(): string {
-    // Enqueue unit clauses.
-    for (let i = 0; i < this.cls.length; i++) {
-      const cl = this.cls[i]!;
-      if (cl.length === 0) return 'unsat';
-      if (cl.length === 1 && !this.enqueue(cl[0]!, i)) return 'unsat';
+    // Prologue (unit clauses + initial propagation) runs only on the first
+    // call. A resumed call (after 'unknown', exact continuation) must skip
+    // it: the solver is mid-search at decision level > 0, and a conflict
+    // found by the initial propagate() there is a normal conflict for the
+    // main loop to analyze — not a level-0 UNSAT.
+    if (!this.solveEntered) {
+      this.solveEntered = true;
+      // Enqueue unit clauses.
+      for (let i = 0; i < this.cls.length; i++) {
+        const cl = this.cls[i]!;
+        if (cl.length === 0) return 'unsat';
+        if (cl.length === 1 && !this.enqueue(cl[0]!, i)) return 'unsat';
+      }
+      if (this.propagate() !== -1) return 'unsat';
     }
-    if (this.propagate() !== -1) return 'unsat';
     for (;;) {
       const confl = this.propagate();
       if (confl !== -1) {
         this.conflicts++;
         if (this.decisionLevel() === 0) return 'unsat';
-        if (this.conflicts > this.conflictBudget) return 'unknown';
         this.varInc /= 0.95;
         this.analyze(confl);
         if (this.conflicts >= this.reduceAt) {
@@ -645,11 +905,23 @@ class Cdcl {
           this.restartCount++;
           this.nextRestart = this.conflicts + this.luby(this.restartCount) * 100;
         }
+        // Budget check AFTER analyze + restart/reduce handling: the state
+        // at return is exactly the state a fresh run has at this conflict
+        // count, so the solver can be resumed later by raising
+        // conflictBudget and calling solve() again (exact continuation).
+        // (Before: it returned before analyze, leaving the trail
+        // mid-conflict, which a resumed run would silently ignore.)
+        if (this.conflicts > this.conflictBudget) return 'unknown';
       } else {
         if (this.trail.length === this.nVars) return 'sat';
         const v = this.pickVar();
         if (v < 0) return 'sat';
         this.decisions++;
+        const kind = this.varKind[v]!;
+        if (kind === 0) this.decCell++;
+        else if (kind === 1) this.decU++;
+        else this.decF++;
+        if (this.diag && this.decisions % 200 === 0) this.samplePick(v);
         this.trailLim.push(this.trail.length);
         this.enqueue(this.phase[v] === 1 ? pos(v) : neg(v), -1);
       }
@@ -679,11 +951,8 @@ function conflictBudgetFor(p: Puzzle): number {
   return 200000;
 }
 
-function solvePuzzle(p: Puzzle, budget?: number): { grid: Int8Array | null; stats: SatStats } {
-  const cnf = buildCnf(p);
-  const solver = new Cdcl(cnf.nVars, cnf.clauses, budget ?? conflictBudgetFor(p), p.width * p.height);
-  const t0 = Date.now();
-  const res = solver.solve();
+// Shared tail of a solve: stats + logs + grid extraction/verification.
+function finishSolve(p: Puzzle, cnf: Cnf, solver: Cdcl, res: string, t0: number): { grid: Int8Array | null; stats: SatStats } {
   const stats: SatStats = {
     solved: res === 'sat',
     vars: cnf.nVars,
@@ -703,6 +972,57 @@ function solvePuzzle(p: Puzzle, budget?: number): { grid: Int8Array | null; stat
         `learntHits=${stats.learntHits} learntTotal=${stats.learntTotal} ms=${Date.now() - t0}`,
     );
   }
+  if (process.env.MIN_DIAG) {
+    const s = solver;
+    const pct = (arr: number[], q: number): number => {
+      if (arr.length === 0) return 0;
+      const a = [...arr].sort((x, y) => x - y);
+      return a[Math.min(a.length - 1, Math.floor(q * a.length))]!;
+    };
+    const share = (arr: number[], lo: number, hi: number): number => {
+      if (arr.length === 0) return 0;
+      let n = 0;
+      for (const v of arr) if (v >= lo && v <= hi) n++;
+      return n / arr.length;
+    };
+    let lbdTot = 0;
+    let lbdN = 0;
+    let lbdLe2 = 0;
+    let lbdLe4 = 0;
+    for (let l = 0; l < s.lbdHist.length; l++) {
+      const c = s.lbdHist[l] ?? 0;
+      lbdTot += l * c;
+      lbdN += c;
+      if (l <= 2) lbdLe2 += c;
+      if (l <= 4) lbdLe4 += c;
+    }
+    console.error(
+      `min mode=${s.minMode} maxLen=${s.minMaxLen} visitCap=${s.minVisitCap} ` +
+        `conf=${s.conflicts} dec=${s.decisions} props=${s.propagations} ` +
+        `learntTot=${s.learntTotal} litsRaw=${s.learntLitsRaw} litsMin=${s.learntLitsMin} ` +
+        `meanRaw=${(s.learntLitsRaw / Math.max(1, s.conflicts)).toFixed(2)} ` +
+        `meanMin=${(s.learntLitsMin / Math.max(1, s.conflicts)).toFixed(2)} ` +
+        `rawP50/p75/p90/p99=${pct(s.lenRawArr, 0.5)}/${pct(s.lenRawArr, 0.75)}/${pct(s.lenRawArr, 0.9)}/${pct(s.lenRawArr, 0.99)} ` +
+        `minP50/p75/p90/p99=${pct(s.lenMinArr, 0.5)}/${pct(s.lenMinArr, 0.75)}/${pct(s.lenMinArr, 0.9)}/${pct(s.lenMinArr, 0.99)} ` +
+        `share33raw=${share(s.lenRawArr, 33, 1e9).toFixed(3)} share33min=${share(s.lenMinArr, 33, 1e9).toFixed(3)} ` +
+        `shareLe8raw=${share(s.lenRawArr, 0, 8).toFixed(3)} shareLe8min=${share(s.lenMinArr, 0, 8).toFixed(3)} ` +
+        `bin=${s.learntBin} tern=${s.learntTern} ` +
+        `lbdMean=${(lbdN ? lbdTot / lbdN : 0).toFixed(2)} lbdLe2=${(lbdN ? lbdLe2 / lbdN : 0).toFixed(3)} lbdLe4=${(lbdN ? lbdLe4 / lbdN : 0).toFixed(3)} ` +
+        `minRemoved1=${s.minRemoved1} minRemovedR=${s.minRemovedR} minClauses=${s.minClauses} ` +
+        `minVisits=${s.minVisitTotal} minCapHits=${s.minCapHits} minMs=${s.minTimeMs} analyzeMs=${s.analyzeTimeMs} ` +
+        `watchVisits=${s.watchVisits} watchLong=${s.watchVisitsLong} wallMs=${Date.now() - t0}`,
+    );
+  }
+  if (process.env.HEAP_DIAG) {
+    console.error(
+      `heap mode=${solver.heapMode} discardAssigned=${solver.discardAssigned} ` +
+        `lostAtUnassign=${solver.lostAtUnassign} (dec=${solver.lostDec} prop=${solver.lostProp} viaDiscard=${solver.lostViaDiscard}) ` +
+        `rebuilds=${solver.rebuilds} decCell/U/F=${solver.decCell}/${solver.decU}/${solver.decF} ` +
+        `sampN=${solver.sampN} sampBetter=${solver.sampBetter} ` +
+        `sampRatio=${(solver.sampN ? solver.sampRatioSum / solver.sampN : 0).toFixed(3)} ` +
+        `sampPct=${(solver.sampN ? solver.sampPctSum / solver.sampN : 0).toFixed(3)}`,
+    );
+  }
   if (res !== 'sat') return { grid: null, stats };
   const grid = new Int8Array(p.width * p.height);
   for (let i = 0; i < grid.length; i++) grid[i] = solver.assign[i] === 1 ? FILLED : EMPTY;
@@ -710,24 +1030,62 @@ function solvePuzzle(p: Puzzle, budget?: number): { grid: Int8Array | null; stat
   return { grid, stats };
 }
 
+function solvePuzzle(p: Puzzle, budget?: number, colFirst?: boolean): { grid: Int8Array | null; stats: SatStats } {
+  const cnf = buildCnf(p, colFirst);
+  const solver = new Cdcl(cnf.nVars, cnf.clauses, budget ?? conflictBudgetFor(p), p.width * p.height, cnf.varKind, parseInt(process.env.HEAP_MODE ?? '1', 10));
+  const t0 = Date.now();
+  const res = solver.solve();
+  return finishSolve(p, cnf, solver, res, t0);
+}
+
+// Resume a solver that stopped at its conflict budget (exact continuation:
+// the budget check in solve() fires after analyze, so the resumed state
+// matches a fresh run at the same conflict count).
+function continuePuzzle(p: Puzzle, cnf: Cnf, solver: Cdcl, budget: number): { grid: Int8Array | null; stats: SatStats } {
+  solver.conflictBudget = budget;
+  const t0 = Date.now();
+  const res = solver.solve();
+  return finishSolve(p, cnf, solver, res, t0);
+}
+
 const I = process.env.MAKEFUN_INPUT_DIR ?? '/input';
 const O = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
 
 // Big-puzzle budget scheme (all counts, never the clock — deterministic).
-// Small/medium puzzles are cheap and always solved first. The big puzzles
-// (max dim > 50) are the time sink: only ~1 of 4 is solvable within a
-// realistic budget, and a full budget on each would blow the 60s limit.
-// So: probe each big puzzle cheaply (PROBE_BUDGET conflicts), order them by
-// decisions/conflict ascending (the most constrained puzzle reaches
-// conflicts with the fewest decisions — on the practice set the solvable
-// i009 is clearly lowest: 2.05 vs 2.99-3.64 at 2k conflicts), then spend
-// the real budget on the most promising one first and stop after the first
-// big solve (one extra big puzzle = +100,000; the rest are unsolved
-// anyway, so there is nothing to gain by burning budget on them).
+// The old driver stopped after the first big solve (700,000 max). The
+// binding constraint is now time, not solvability: sat9m1 solves i007
+// (55,516 conf, row-first) and i009 (63,027 row-first / 43,294 col-first),
+// but two full solves at ~1.7k conf/s already fill the 60s limit, so the
+// driver may only attempt TWO big puzzles and must pick them well.
+// Picking rule (from the 1k probe, row-first, no extra budget): attempt
+// the MIN-dpc puzzle and the MAX-dpc puzzle. On the practice set the two
+// solvers sit at opposite ends of the dpc spectrum (i009 lowest 2.17,
+// i007 highest 4.67; i010 2.81 and i008 3.32 sit in the middle and are
+// unsolved at 65k), and the same extremes hold at 10k/20k (i007 highest
+// dpc at every budget). This is validated on 4 practice puzzles only —
+// it is a heuristic, not a theorem. Orientation: the min-dpc puzzle is
+// attempted COL-FIRST (i009 solves 1.46x cheaper col-first: 43,294 vs
+// 63,027 conflicts — the saving is what makes two solves fit at all);
+// the max-dpc puzzle is attempted ROW-FIRST (i007 FLIPS: solved
+// row-first, unsolved col-first). No retries: a failed attempt is not
+// repeated in the other orientation (too expensive to fit).
+// Outputs are written INCREMENTALLY (empty grids upfront, real grids as
+// soon as a puzzle solves and verifies) so a 60s grader kill still
+// leaves every solved puzzle's file on disk.
 const PROBE_BUDGET = 1000;
 const BIG_BUDGET = 65000;
-const BIG_PHASE_CAP = 75000; // probe + real solves, total conflicts
+const BIG_PHASE_CAP = 134000; // probes (4k) + min attempt (65k) + max attempt (65k)
 
+const DIAG_IDS = process.env.DIAG_IDS ? process.env.DIAG_IDS.split(',') : null;
+const DIAG_BUDGET = process.env.DIAG_BUDGET ? parseInt(process.env.DIAG_BUDGET, 10) : undefined;
+if (DIAG_IDS) {
+  for (const id of DIAG_IDS) {
+    const p = readPuzzle(readFileSync(join(I, id, 'puzzle.txt'), 'utf8'));
+    const { grid, stats } = solvePuzzle(p, DIAG_BUDGET);
+    void grid; void stats;
+  }
+  process.exit(0);
+}
 const ids = readdirSync(I).sort();
 const puzzles = new Map<string, Puzzle>();
 for (const id of ids) puzzles.set(id, readPuzzle(readFileSync(join(I, id, 'puzzle.txt'), 'utf8')));
@@ -738,47 +1096,63 @@ const isBig = (id: string): boolean => {
 const small = ids.filter((id) => !isBig(id));
 const big = ids.filter((id) => isBig(id));
 
-const results = new Map<string, Int8Array | null>();
-for (const id of small) {
-  const { grid } = solvePuzzle(puzzles.get(id)!);
-  results.set(id, grid);
-}
-
-let bigSpent = 0;
-if (big.length > 0) {
-  // Probe: cheap ordering signal.
-  const scored: { id: string; dpc: number }[] = [];
-  for (const id of big) {
-    const p = puzzles.get(id)!;
-    const cnf = buildCnf(p);
-    const solver = new Cdcl(cnf.nVars, cnf.clauses, PROBE_BUDGET, p.width * p.height);
-    solver.solve();
-    bigSpent += solver.conflicts;
-    const dpc = solver.decisions / Math.max(1, solver.conflicts);
-    scored.push({ id, dpc });
-    if (process.env.MAKEFUN_VERBOSE)
-      console.error(`probe ${id} dpc=${dpc.toFixed(3)} conf=${solver.conflicts} dec=${solver.decisions}`);
-  }
-  scored.sort((a, b) => a.dpc - b.dpc || (a.id < b.id ? -1 : 1));
-  if (process.env.MAKEFUN_VERBOSE)
-    console.error('big order: ' + scored.map((x) => `${x.id}(${x.dpc.toFixed(2)})`).join(' '));
-  // Real solves in probe order; stop after the first big solve.
-  for (const { id } of scored) {
-    if (bigSpent >= BIG_PHASE_CAP) break;
-    const budget = Math.min(BIG_BUDGET, BIG_PHASE_CAP - bigSpent);
-    const { grid, stats } = solvePuzzle(puzzles.get(id)!, budget);
-    bigSpent += stats.conflicts;
-    results.set(id, grid);
-    if (grid !== null) break;
-  }
-  for (const id of big) if (!results.has(id)) results.set(id, null);
-}
-
-for (const id of ids) {
+function writeGrid(id: string, grid: Int8Array | null): void {
   const p = puzzles.get(id)!;
-  const grid = results.get(id) ?? null;
   const out = grid ?? new Int8Array(p.width * p.height);
   mkdirSync(join(O, id), { recursive: true });
   writeFileSync(join(O, id, 'solution.txt'), gridText(p, out));
   if (process.env.MAKEFUN_VERBOSE) console.error(id, 'solved=' + (grid !== null));
 }
+
+// Empty grids upfront so every puzzle has a file even if the run is killed.
+for (const id of ids) writeGrid(id, null);
+
+for (const id of small) {
+  const { grid } = solvePuzzle(puzzles.get(id)!);
+  if (grid !== null) writeGrid(id, grid);
+}
+
+let bigSpent = 0;
+if (big.length > 0) {
+  // Probe: cheap ordering signal (row-first, 1k conflicts each). Keep the
+  // probe solvers: the max-dpc attempt continues its probe solver instead
+  // of rebuilding (exact continuation — saves one CNF build + 1k conflicts).
+  const scored: { id: string; dpc: number; solver: Cdcl; cnf: Cnf }[] = [];
+  for (const id of big) {
+    const p = puzzles.get(id)!;
+    const cnf = buildCnf(p, false);
+    const solver = new Cdcl(cnf.nVars, cnf.clauses, PROBE_BUDGET, p.width * p.height, cnf.varKind, parseInt(process.env.HEAP_MODE ?? '1', 10));
+    solver.solve();
+    bigSpent += solver.conflicts;
+    const dpc = solver.decisions / Math.max(1, solver.conflicts);
+    scored.push({ id, dpc, solver, cnf });
+    if (process.env.MAKEFUN_VERBOSE)
+      console.error(`probe ${id} dpc=${dpc.toFixed(3)} conf=${solver.conflicts} dec=${solver.decisions}`);
+  }
+  // Min-dpc and max-dpc (ties: lowest id first — deterministic).
+  const byAsc = [...scored].sort((a, b) => a.dpc - b.dpc || (a.id < b.id ? -1 : 1));
+  const byDesc = [...scored].sort((a, b) => b.dpc - a.dpc || (a.id < b.id ? -1 : 1));
+  const minId = byAsc[0]!.id;
+  const maxId = byDesc[0]!.id;
+  if (process.env.MAKEFUN_VERBOSE)
+    console.error(`big order: min-dpc=${minId} max-dpc=${maxId} ` + scored.map((x) => `${x.id}(${x.dpc.toFixed(2)})`).join(' '));
+  // Attempt 1: min-dpc puzzle, COL-FIRST (cheaper when it works).
+  if (bigSpent < BIG_PHASE_CAP) {
+    const budget = Math.min(BIG_BUDGET, BIG_PHASE_CAP - bigSpent);
+    const { grid, stats } = solvePuzzle(puzzles.get(minId)!, budget, true);
+    bigSpent += stats.conflicts;
+    if (grid !== null) writeGrid(minId, grid);
+  }
+  // Attempt 2: max-dpc puzzle, ROW-FIRST (col-first flips this kind),
+  // continued from its probe solver (exact continuation).
+  if (maxId !== minId && bigSpent < BIG_PHASE_CAP) {
+    const budget = Math.min(BIG_BUDGET, BIG_PHASE_CAP - bigSpent);
+    const entry = scored.find((x) => x.id === maxId)!;
+    const before = entry.solver.conflicts;
+    const { grid, stats } = continuePuzzle(puzzles.get(maxId)!, entry.cnf, entry.solver, budget);
+    bigSpent += stats.conflicts - before;
+    if (grid !== null) writeGrid(maxId, grid);
+  }
+  if (process.env.MAKEFUN_VERBOSE) console.error(`bigSpent=${bigSpent}`);
+}
+

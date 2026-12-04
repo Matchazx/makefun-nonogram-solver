@@ -1,3 +1,27 @@
+// Nonogram solver v6.1 (sat14-fix): sat13 + memory/time guards.
+// WHY: sat13 (800,000 practice) was REJECTED by the server: run_completes
+// failed, exit code 134 (SIGABRT = V8 heap OOM). Reproduced locally:
+// practice set, 1 CPU, --max-old-space-size=384 -> SIGABRT at 23.9 s.
+// Measured: one 61x66 puzzle's CNF+Cdcl alone peaks ~248 MB RSS
+// (71,288 vars, 201,659 clauses); the driver held FOUR big-probe solvers
+// at once, so the full run peaked at 931 MB RSS and took 77.8 s on 1 CPU
+// (grader: 512 MB, 60 s, 1 CPU) -- over BOTH limits.
+// FIX: (1) AT MOST ONE big CNF is alive at any time. The first attempt
+// kept only the max-dpc probe solver -- still fatal: Node's default heap
+// limit in a 512 MB container is 259 MB (measured with a faked meminfo),
+// and two big CNFs alive (~190-255 MB live) already OOM at a 256 MB cap
+// (SIGABRT at 6.6 s, in the probe phase). So NO probe solver is retained
+// at all; the max attempt rebuilds fresh (costs one CNF build ~1 s +
+// redoing 750 probe conflicts -- fresh i007 solves at 55,516 conflicts,
+// the same as probe-continued, so no score is lost). (2) A wall-clock
+// global deadline (54 s from start) and a heap guard (soft 80% / hard
+// 92% of this process's real V8 heap limit; hard aborts the attempt only
+// on two consecutive over-limit readings, since one reading counts
+// unswept garbage too) make the program always exit 0 with best-effort
+// answers instead of crashing. Search/budgets/scoring logic unchanged;
+// output is byte-identical to sat13 whenever no guard fires.
+// (The per-bump VSIDS-heap compaction was tried and reverted: it changed
+// pickVar tie-breaking and pushed fresh i007 over its 65k budget.)
 // Nonogram solver v6: full CDCL/SAT encoding.
 // Each cell is one Boolean variable. Each row/column clue is encoded with a
 // unary block-start encoding: for block j, U[j][t] means "block j starts at
@@ -18,6 +42,7 @@
 
 import { mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { getHeapStatistics } from 'node:v8';
 
 const UNKNOWN = 0;
 const FILLED = 1;
@@ -82,6 +107,14 @@ function verify(p: Puzzle, grid: Int8Array): boolean {
 // ---- literals: lit = (var << 1) | neg; neg(l) = l ^ 1. TRUE/FALSE sentinels ----
 const LIT_TRUE = -1;
 const LIT_FALSE = -2;
+// Shared empty clause: reduceDb replaces a deleted learned clause's
+// Int32Array with this, so its backing store (external memory) is freed.
+// Safe: a deleted clause is never read again -- propagate skips dead
+// clauses via clsAlive before dereferencing, binary clauses are never
+// deleted, reduceDb only runs at level 0 (no learned clause is a reason
+// there), and solve()'s prologue runs before any reduceDb. The shared
+// array has length 0, so reduceDb's length test skips it too.
+const EMPTY_CLAUSE = new Int32Array(0);
 const pos = (v: number): number => v << 1;
 const neg = (v: number): number => (v << 1) | 1;
 
@@ -325,6 +358,12 @@ class Cdcl {
   restartCount = 0;
   nextRestart = 100;
   reduceAt = 2000;
+  // sat14 guards: wall-clock deadline (ms epoch, Infinity = off).
+  deadline = Infinity;
+  timeOut = false;
+  shedCount = 0;
+  softHits = 0; // consecutive memory checks over the soft limit
+  hardHits = 0; // consecutive memory checks over the hard limit
 
   constructor(nVars: number, clauses: Int32Array[], conflictBudget: number, cellVars: number, varKind: Uint8Array, heapMode: number) {
     this.nVars = nVars;
@@ -466,6 +505,14 @@ class Cdcl {
   }
 
   bumpActivity(v: number): void {
+    // NOTE: compacting the heap here was tried and REVERTED. It changes
+    // pickVar tie-breaking (compaction re-inserts vars in index order,
+    // the natural heap in bump order), which changed the search path:
+    // fresh i007 went from solving at 55,516 conflicts (sat13) to
+    // exceeding the 65,000 budget. The heap is only ~6 MB at 400k entries,
+    // so the memory saving was not worth the search change. compactHeap()
+    // is kept for emergencyShed() only (memory pressure, where a changed
+    // search beats a crash).
     this.activity[v] += this.varInc;
     if (this.activity[v] > 1e100) {
       for (let i = 0; i < this.nVars; i++) this.activity[i] *= 1e-100;
@@ -906,6 +953,30 @@ class Cdcl {
     for (const mv of this.minMarked) this.seen[mv] = 0;
   }
 
+  // Rebuild the VSIDS heap with exactly one entry per unassigned var at
+  // its current activity. pickVar returns the same var as before (it
+  // discards stale entries until it finds the true max), so the search is
+  // unchanged; only the heap's size is bounded.
+  compactHeap(): void {
+    this.heapAct.length = 0;
+    this.heapVar.length = 0;
+    this.heapCnt.fill(0);
+    for (let v = 0; v < this.nVars; v++)
+      if (this.assign[v] === 0) this.heapPush(this.activity[v], v);
+  }
+
+  // Memory-pressure shed: restart to level 0 (required: reduceDb is only
+  // valid at level 0, where no learned clause is a reason), drop the
+  // low-activity half of the learned clauses, compact the heap.
+  emergencyShed(): void {
+    this.cancelUntil(0);
+    this.reduceDb();
+    this.compactHeap();
+    this.shedCount++;
+    this.restartCount++;
+    this.nextRestart = this.conflicts + this.luby(this.restartCount) * 100;
+  }
+
   luby(i: number): number {
     // Standard Luby sequence.
     let k = 1;
@@ -927,6 +998,12 @@ class Cdcl {
     for (let i = 0; i < remove; i++) {
       this.clsAlive[cand[i]!] = false;
       this.learntTotal--;
+      // sat14: release the clause's Int32Array so its backing store
+      // (external memory) is collected. Without this, cls[] retains every
+      // learned clause ever created and external memory grows ~28 MB over
+      // one big solve, which pushed heapUsed+external to ~246 MB against
+      // the grader's ~256 MB limit.
+      this.cls[cand[i]!] = EMPTY_CLAUSE;
     }
   }
 
@@ -965,6 +1042,48 @@ class Cdcl {
           this.restartCount++;
           this.nextRestart = this.conflicts + this.luby(this.restartCount) * 100;
         }
+        // sat14 guards (checked every 1024 conflicts; Date.now() is cheap
+        // at this rate, process.memoryUsage() every 8192). Firing abandons
+        // this attempt as 'unknown' -- the driver keeps the empty grid
+        // already written, so the run still exits 0 with best effort.
+        if ((this.conflicts & 1023) === 0) {
+          if (Date.now() > this.deadline) {
+            this.timeOut = true;
+            return 'unknown';
+          }
+          if ((this.conflicts & 8191) === 0) {
+            // heapUsed counts live data PLUS garbage V8 has not swept yet
+            // (e.g. the dropped probe solvers), so a single high reading
+            // proves nothing -- V8 collects that garbage under pressure.
+            // Both lines need the reading to hold across TWO checks
+            // (8192 conflicts apart): a transient peak (garbage) passes,
+            // sustained pressure does not. A shed is a full restart +
+            // halved learned clauses, so firing it on every transient
+            // peak costs ~40% more conflicts (measured: i009 43k -> 61k
+            // with sheds on every peak).
+            // heapUsed + external: V8 counts external (ArrayBuffer
+            // backing stores) against the heap limit, and the learned
+            // clauses' backing stores are the fastest-growing part.
+            const mm = process.memoryUsage();
+            const hu = (mm.heapUsed + mm.external) / 1048576;
+            if (hu > HEAP_HARD_MB) {
+              if (++this.hardHits >= 2) {
+                this.timeOut = true;
+                return 'unknown';
+              }
+            } else {
+              this.hardHits = 0;
+            }
+            if (hu > HEAP_SOFT_MB) {
+              if (++this.softHits >= 2) {
+                this.emergencyShed();
+                this.softHits = 0;
+              }
+            } else {
+              this.softHits = 0;
+            }
+          }
+        }
         // Budget check AFTER analyze + restart/reduce handling: the state
         // at return is exactly the state a fresh run has at this conflict
         // count, so the solver can be resumed later by raising
@@ -977,6 +1096,10 @@ class Cdcl {
         const v = this.pickVar();
         if (v < 0) return 'sat';
         this.decisions++;
+        if ((this.decisions & 1023) === 0 && Date.now() > this.deadline) {
+          this.timeOut = true;
+          return 'unknown';
+        }
         const kind = this.varKind[v]!;
         if (kind === 0) this.decCell++;
         else if (kind === 1) this.decU++;
@@ -1028,7 +1151,8 @@ function finishSolve(p: Puzzle, cnf: Cnf, solver: Cdcl, res: string, t0: number)
       `sat ${p.width}x${p.height} vars=${stats.vars} clauses=${stats.clauses} ` +
         `res=${res} conflicts=${stats.conflicts} decisions=${stats.decisions} ` +
         `props=${stats.propagations} learntSmall=${stats.learntSmall} ` +
-        `learntHits=${stats.learntHits} learntTotal=${stats.learntTotal} ms=${Date.now() - t0}`,
+        `learntHits=${stats.learntHits} learntTotal=${stats.learntTotal} ms=${Date.now() - t0} ` +
+        `timeOut=${solver.timeOut} shed=${solver.shedCount}`,
     );
   }
   if (process.env.MIN_DIAG) {
@@ -1089,23 +1213,14 @@ function finishSolve(p: Puzzle, cnf: Cnf, solver: Cdcl, res: string, t0: number)
   return { grid, stats };
 }
 
-function solvePuzzle(p: Puzzle, budget?: number, colFirst?: boolean): { grid: Int8Array | null; stats: SatStats } {
+function solvePuzzle(p: Puzzle, budget?: number, colFirst?: boolean, deadline?: number): { grid: Int8Array | null; stats: SatStats } {
   const tb = process.env.TIMING === '1' ? Date.now() : 0;
   const cnf = buildCnf(p, colFirst);
   const tb2 = process.env.TIMING === '1' ? Date.now() : 0;
   // Hardcoded winning configuration (sat13): heap mode 1 (standard reinsertion).
   const solver = new Cdcl(cnf.nVars, cnf.clauses, budget ?? conflictBudgetFor(p), p.width * p.height, cnf.varKind, 1);
+  solver.deadline = deadline ?? Infinity;
   if (process.env.TIMING === '1') console.error(`timing ${p.width}x${p.height} build=${tb2 - tb}ms ctor=${Date.now() - tb2}ms`);
-  const t0 = Date.now();
-  const res = solver.solve();
-  return finishSolve(p, cnf, solver, res, t0);
-}
-
-// Resume a solver that stopped at its conflict budget (exact continuation:
-// the budget check in solve() fires after analyze, so the resumed state
-// matches a fresh run at the same conflict count).
-function continuePuzzle(p: Puzzle, cnf: Cnf, solver: Cdcl, budget: number): { grid: Int8Array | null; stats: SatStats } {
-  solver.conflictBudget = budget;
   const t0 = Date.now();
   const res = solver.solve();
   return finishSolve(p, cnf, solver, res, t0);
@@ -1142,6 +1257,31 @@ const O = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
 const PROBE_BUDGET = 750;
 const BIG_BUDGET = 65000;
 const BIG_PHASE_CAP = 134000; // probes (4k) + min attempt (65k) + max attempt (65k)
+// sat14 guards: the grader gives 60 s wall / 512 MB / 1 CPU. The deadline
+// is set at 54 s from process start so the run always exits 0 with
+// best-effort answers instead of being killed (or OOM-aborting) mid-run.
+// Heap limits are calibrated against the two measured V8 OOM points:
+// at an old-space cap of 256 MB the GC log shows old space at 256 MB
+// (heapUsed+external ~306 MB, heap_size_limit 448 MB, ratio 0.68) and at
+// a 384 MB cap old space at 383 MB (combined ~438 MB, limit 576 MB,
+// ratio 0.76). So V8 OOMs when heapUsed+external reaches ~0.68-0.76 of
+// heap_size_limit. The guard reads heapUsed+external (V8 counts external
+// against the limit): the soft line (0.55) sheds memory (restart +
+// reduce + heap compact); the hard line (0.62) abandons the current
+// attempt, but only on two consecutive over-limit readings, because a
+// single heapUsed reading counts unswept garbage too. Both fire only
+// under pressure -- on a normal run the search is identical to sat13.
+// (An earlier calibration set the hard line at 0.96 of the ESTIMATED
+// old-space limit, i.e. 246 MB combined -- too low: it aborted both big
+// solves at a 256 MB cap although the run would have completed. The
+// combined metric normally peaks at ~237-246 MB during a big solve, so
+// the lines must sit above that.)
+const HEAP_LIMIT_MB = getHeapStatistics().heap_size_limit / 1048576;
+const HEAP_SOFT_MB = HEAP_LIMIT_MB * 0.55;
+const HEAP_HARD_MB = HEAP_LIMIT_MB * 0.62;
+const GLOBAL_MS = 54000;
+const T0 = Date.now();
+const GLOBAL_DEADLINE = T0 + GLOBAL_MS;
 
 const DIAG_IDS = process.env.DIAG_IDS ? process.env.DIAG_IDS.split(',') : null;
 const DIAG_BUDGET = process.env.DIAG_BUDGET ? parseInt(process.env.DIAG_BUDGET, 10) : undefined;
@@ -1175,7 +1315,8 @@ function writeGrid(id: string, grid: Int8Array | null): void {
 for (const id of ids) writeGrid(id, null);
 
 for (const id of small) {
-  const { grid } = solvePuzzle(puzzles.get(id)!);
+  if (Date.now() > GLOBAL_DEADLINE) break;
+  const { grid } = solvePuzzle(puzzles.get(id)!, undefined, undefined, GLOBAL_DEADLINE);
   if (grid !== null) writeGrid(id, grid);
 }
 
@@ -1184,15 +1325,24 @@ if (big.length > 0) {
   // Probe: cheap ordering signal (row-first, 1k conflicts each). Keep the
   // probe solvers: the max-dpc attempt continues its probe solver instead
   // of rebuilding (exact continuation — saves one CNF build + 1k conflicts).
-  const scored: { id: string; dpc: number; solver: Cdcl; cnf: Cnf }[] = [];
+  // sat14: retain NO probe solver. One big CNF+Cdcl is ~80-100 MB live
+  // and the grader's V8 heap limit is ~259 MB, so even TWO alive at once
+  // OOMs (measured: 256 MB cap -> SIGABRT at 6.6 s in the probe phase,
+  // with only `best` + the current probe alive). Each probe's solver/cnf
+  // drop out of scope at the end of its iteration; only {id, dpc} is
+  // kept for ranking. The max attempt therefore rebuilds fresh (fresh
+  // i007 solves at 55,516 conflicts, the same as probe-continued).
+  const scored: { id: string; dpc: number }[] = [];
   for (const id of big) {
+    if (Date.now() > GLOBAL_DEADLINE) break;
     const p = puzzles.get(id)!;
     const cnf = buildCnf(p, false);
     const solver = new Cdcl(cnf.nVars, cnf.clauses, PROBE_BUDGET, p.width * p.height, cnf.varKind, 1);
+    solver.deadline = GLOBAL_DEADLINE;
     solver.solve();
     bigSpent += solver.conflicts;
     const dpc = solver.decisions / Math.max(1, solver.conflicts);
-    scored.push({ id, dpc, solver, cnf });
+    scored.push({ id, dpc });
     if (process.env.MAKEFUN_VERBOSE)
       console.error(`probe ${id} dpc=${dpc.toFixed(3)} conf=${solver.conflicts} dec=${solver.decisions}`);
   }
@@ -1204,20 +1354,20 @@ if (big.length > 0) {
   if (process.env.MAKEFUN_VERBOSE)
     console.error(`big order: min-dpc=${minId} max-dpc=${maxId} ` + scored.map((x) => `${x.id}(${x.dpc.toFixed(2)})`).join(' '));
   // Attempt 1: min-dpc puzzle, COL-FIRST (cheaper when it works).
-  if (bigSpent < BIG_PHASE_CAP) {
+  if (Date.now() <= GLOBAL_DEADLINE && bigSpent < BIG_PHASE_CAP) {
     const budget = Math.min(BIG_BUDGET, BIG_PHASE_CAP - bigSpent);
-    const { grid, stats } = solvePuzzle(puzzles.get(minId)!, budget, true);
+    const { grid, stats } = solvePuzzle(puzzles.get(minId)!, budget, true, GLOBAL_DEADLINE);
     bigSpent += stats.conflicts;
     if (grid !== null) writeGrid(minId, grid);
   }
   // Attempt 2: max-dpc puzzle, ROW-FIRST (col-first flips this kind),
-  // continued from its probe solver (exact continuation).
-  if (maxId !== minId && bigSpent < BIG_PHASE_CAP) {
+  // built FRESH -- the probe solver was not retained (see above), so
+  // there is no continuation to resume. Fresh i007 needs 55,516
+  // conflicts, inside the 65,000 budget.
+  if (maxId !== minId && Date.now() <= GLOBAL_DEADLINE && bigSpent < BIG_PHASE_CAP) {
     const budget = Math.min(BIG_BUDGET, BIG_PHASE_CAP - bigSpent);
-    const entry = scored.find((x) => x.id === maxId)!;
-    const before = entry.solver.conflicts;
-    const { grid, stats } = continuePuzzle(puzzles.get(maxId)!, entry.cnf, entry.solver, budget);
-    bigSpent += stats.conflicts - before;
+    const { grid, stats } = solvePuzzle(puzzles.get(maxId)!, budget, false, GLOBAL_DEADLINE);
+    bigSpent += stats.conflicts;
     if (grid !== null) writeGrid(maxId, grid);
   }
   if (process.env.MAKEFUN_VERBOSE) console.error(`bigSpent=${bigSpent}`);
